@@ -31,17 +31,23 @@ window.__ModuleLoader__.load({
       providerGlm: "GLM Coding Plan",
       providerDeepseek: "DeepSeek",
       providerAi302: "302.AI",
+      providerMinimax: "MiniMax",
       providerOpencodeGo: "OpenCode Go",
       statusNotConfigured: "未配置 API Key",
       statusNotInstalled: "未安装 codex CLI",
       statusError: "查询失败",
+      pluginDisabled: "额度查询已禁用；需在插件配置中显式设置 enabled: true 后手动刷新。",
+      // 登录态（refresh token）没坏，只是 15 分钟的访问令牌到期而刷新被关掉：
+      // 说成「登录态过期」会让人去重新登录，方向完全错了。
+      oauthRefreshDisabled: "Kimi 访问令牌已过期（约 15 分钟有效期），自动刷新默认关闭（allowKimiOAuthRefresh: false）；CLI 登录态本身仍有效 —— 运行一次 kimi，或开启该选项后点刷新即可。",
       noApiKeyDeepseek: "未找到 DeepSeek API Key（默认环境变量 DEEPSEEK_API_KEY，可在插件配置中改环境变量名）。",
       noApiKey302: "未找到 302.AI API Key（默认 DSH 凭据 AI_302_API_KEY，可在插件配置中改环境变量名）。",
+      noApiKeyMinimax: "未找到 MiniMax API Key（默认 DSH 凭据 MINIMAX_API_KEY，也兼容 MINIMAX_API_API_KEY；可在插件配置中改凭据名）。",
       noApiKeyOpencode: "未找到 OpenCode Go API Key（默认环境变量 OPENCODE_GO_API_KEY，或 ~/.local/share/opencode/auth.json 的 opencode-go 条目）。",
       noApiKeyGlm: "未找到 GLM Coding Plan API Key（默认 DSH 凭据 ZAI_CODING_CN_API_KEY，可在插件配置中改凭据名）。",
       noCredentialsKimi: "未找到 Kimi 登录态（~/.kimi-code/credentials/kimi-code.json），请先运行 kimi login。",
       loginExpired: "Kimi 登录态已过期，请运行 kimi login 重新登录。",
-      unauthorized: "API Key 无效或已过期（401）。",
+      unauthorized: "API Key 无效或已过期。",
       network: "网络请求失败，请稍后重试。",
       httpError: "接口返回 HTTP {status}。",
       remainingShort: "剩余",
@@ -80,17 +86,23 @@ window.__ModuleLoader__.load({
       providerGlm: "GLM Coding Plan",
       providerDeepseek: "DeepSeek",
       providerAi302: "302.AI",
+      providerMinimax: "MiniMax",
       providerOpencodeGo: "OpenCode Go",
       statusNotConfigured: "API key not configured",
       statusNotInstalled: "codex CLI not installed",
       statusError: "Query failed",
+      pluginDisabled: "Quota queries are disabled; explicitly set enabled: true in plugin config, then refresh manually.",
+      // The login (refresh token) is fine — only the 15-minute access token lapsed
+      // while refresh is switched off. "session expired" sends people to re-login.
+      oauthRefreshDisabled: "Kimi's access token expired (≈15 min lifetime) and automatic refresh is off by default (allowKimiOAuthRefresh: false); the CLI login itself is still valid — run the kimi CLI once, or enable the option and refresh.",
       noApiKeyDeepseek: "No DeepSeek API key found (default env var DEEPSEEK_API_KEY; rename via plugin config).",
       noApiKey302: "No 302.AI API key found (DSH credential AI_302_API_KEY; rename via plugin config).",
+      noApiKeyMinimax: "No MiniMax API key found (default DSH credential MINIMAX_API_KEY; MINIMAX_API_API_KEY is also supported; rename via plugin config).",
       noApiKeyOpencode: "No OpenCode Go API key found (default env var OPENCODE_GO_API_KEY, or the opencode-go entry in ~/.local/share/opencode/auth.json).",
       noApiKeyGlm: "No GLM Coding Plan API key found (DSH credential ZAI_CODING_CN_API_KEY; rename via plugin config).",
       noCredentialsKimi: "No Kimi login state found (~/.kimi-code/credentials/kimi-code.json); run kimi login first.",
       loginExpired: "Kimi login expired; run kimi login to sign in again.",
-      unauthorized: "API key is invalid or expired (401).",
+      unauthorized: "API key is invalid or expired.",
       network: "Network request failed, try again later.",
       httpError: "HTTP {status} from the endpoint.",
       remainingShort: "left",
@@ -118,9 +130,45 @@ window.__ModuleLoader__.load({
       settingsHint: "Choose which providers' quotas are shown",
     };
 
-    // Client-side Remote contribution. The result codec is a pass-through
-    // parser: the Host already validates the business result against its own
-    // zod schema before it crosses the wire.
+    // 0.1.7 strict codecs materialize a schema via create(), not schema.
+    const providersFilterSchema = {
+      parse(value) {
+        if (value == null) return value;
+        const names = ["codex", "kimi", "glm", "deepseek", "ai302", "minimax", "opencodeGo"];
+        if (!Array.isArray(value) || value.some((name) => !names.includes(name))) {
+          throw new TypeError("Invalid quota provider filter");
+        }
+        return value;
+      },
+    };
+    const resultSchema = {
+      parse(value) {
+        const fail = () => { throw new TypeError("Invalid quota result"); };
+        const scalar = (v, type) => v === null || (typeof v === type && (type !== "number" || Number.isFinite(v)));
+        if (!value || typeof value.fetchedAt !== "string" || !value.providers) fail();
+        for (const name of ["codex", "kimi", "glm", "deepseek", "ai302", "minimax", "opencodeGo"]) {
+          const p = value.providers[name];
+          if (!p || typeof p.kind !== "string" || typeof p.status !== "string" || !scalar(p.error, "string")) fail();
+          if (name !== "codex" && typeof p.keyConfigured !== "boolean") fail();
+          // MiniMax follows its key: a pay-as-you-go key yields a wallet balance,
+          // an M Plan key yields quota windows.
+          const balanceShape = name === "deepseek" || name === "ai302" || (name === "minimax" && p.kind === "balance");
+          if (balanceShape) {
+            if (!scalar(p.available, "boolean") || !Array.isArray(p.balances)) fail();
+            for (const b of p.balances) {
+              if (!b || !["currency", "totalBalance", "grantedBalance", "toppedUpBalance"].every((key) => scalar(b[key], "string")) || !scalar(b.remainingAmount, "number")) fail();
+            }
+          } else {
+            if (!scalar(p.plan, "string") || !Array.isArray(p.windows)) fail();
+            for (const w of p.windows) {
+              if (w === null) continue;
+              if (!w || typeof w.name !== "string" || !scalar(w.resetsAt, "string") || !["usedPercent", "remainingPercent", "limitWindowSeconds"].every((key) => scalar(w[key], "number"))) fail();
+            }
+          }
+        }
+        return value;
+      },
+    };
     const TYPERT_REMOTE = {
       package: "dsh-ai-quota",
       descriptors: [
@@ -135,17 +183,18 @@ window.__ModuleLoader__.load({
               name: "filter",
               wire: "filter",
               source: "json",
+              acceptsUndefined: true,
               codec: {
                 mode: "strict",
                 typeSymbol: "dsh-ai-quota#ProvidersFilter",
-                schema: { parse(value) { return value; } },
+                create: () => providersFilterSchema,
               },
             },
           ],
           result: {
             mode: "strict",
             typeSymbol: "dsh-ai-quota#AiQuotaResult",
-            schema: { parse(value) { return value; } },
+            create: () => resultSchema,
           },
         },
         {
@@ -159,17 +208,18 @@ window.__ModuleLoader__.load({
               name: "filter",
               wire: "filter",
               source: "json",
+              acceptsUndefined: true,
               codec: {
                 mode: "strict",
                 typeSymbol: "dsh-ai-quota#ProvidersFilter",
-                schema: { parse(value) { return value; } },
+                create: () => providersFilterSchema,
               },
             },
           ],
           result: {
             mode: "strict",
             typeSymbol: "dsh-ai-quota#AiQuotaResult",
-            schema: { parse(value) { return value; } },
+            create: () => resultSchema,
           },
         },
       ],
@@ -404,9 +454,12 @@ window.__ModuleLoader__.load({
 
     function errorText(value, t, name) {
       const e = value.error || "";
+      if (value.status === "disabled") return t("pluginDisabled");
+      if (e === "oauth-refresh-disabled") return t("oauthRefreshDisabled");
       if (value.status === "not-configured") {
         if (name === "deepseek") return t("noApiKeyDeepseek");
         if (name === "ai302") return t("noApiKey302");
+        if (name === "minimax") return t("noApiKeyMinimax");
         if (name === "glm") return t("noApiKeyGlm");
         if (name === "kimi") return e === "login-expired" ? t("loginExpired") : t("noCredentialsKimi");
         return t("noApiKeyOpencode");
@@ -512,7 +565,7 @@ window.__ModuleLoader__.load({
 
     // ---- cache + per-provider independent loading ----
     const CACHE_KEY = "dsh-ai-quota.cache.v1";
-    const PROVIDER_NAMES = ["codex", "kimi", "glm", "opencodeGo", "deepseek", "ai302"];
+    const PROVIDER_NAMES = ["codex", "kimi", "glm", "opencodeGo", "deepseek", "ai302", "minimax"];
 
     function loadCache() {
       try {
@@ -818,6 +871,7 @@ window.__ModuleLoader__.load({
       ["codex", ["codex"]],
       ["kimi", ["kimi", "moonshot"]],
       ["deepseek", ["deepseek"]],
+      ["minimax", ["minimax"]],
       // GLM Coding Plan routes are named after the vendor (zai-coding-cn,
       // glm-cn, zhipu-bigmodel-coding); `glm` also covers a route that merely
       // names its plan.
@@ -1000,6 +1054,9 @@ window.__ModuleLoader__.load({
 
       const statuses = Object.fromEntries(PROVIDER_NAMES.map((name) => [name, statusOf(name)]));
       const updated = fmtUpdatedAt(cards.fetchedAt, t, now);
+      // MiniMax 跟随 key 类型：按量 key 显示钱包余额，订阅 key 显示额度窗口。
+      const minimax = cards.providers.minimax || {};
+      const minimaxPlan = minimax.kind === "subscription";
 
       // Two levels live inside this one settings section: the quotas, and the
       // embedded page the header's gear opens.
@@ -1037,7 +1094,11 @@ window.__ModuleLoader__.load({
           renderProvider("glm", null, React.createElement(SubscriptionBody, { value: cards.providers.glm || {}, t }), true),
           renderProvider("opencodeGo", null, React.createElement(SubscriptionBody, { value: cards.providers.opencodeGo || {}, t }), true),
           renderProvider("deepseek", React.createElement(BalanceHead, { value: cards.providers.deepseek || {}, t }), React.createElement(BalanceBody, { value: cards.providers.deepseek || {}, t }), true),
-          renderProvider("ai302", React.createElement(BalanceHead, { value: cards.providers.ai302 || {}, t }), React.createElement(BalanceBody, { value: cards.providers.ai302 || {}, t }), true)
+          renderProvider("ai302", React.createElement(BalanceHead, { value: cards.providers.ai302 || {}, t }), React.createElement(BalanceBody, { value: cards.providers.ai302 || {}, t }), true),
+          renderProvider("minimax",
+            minimaxPlan ? null : React.createElement(BalanceHead, { value: minimax, t }),
+            React.createElement(minimaxPlan ? SubscriptionBody : BalanceBody, { value: minimax, t }),
+            true)
         )
       );
     }

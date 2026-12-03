@@ -16,6 +16,7 @@
 //                  access token via {kimiOauthHost}/api/oauth/token when
 //                  expired; 5h / weekly quota windows.
 //   - DeepSeek   : GET {deepseekBaseUrl}/user/balance with a Bearer key.
+//   - MiniMax    : GET {minimaxBaseUrl}/account/query_balance with a Bearer key.
 //   - GLM Coding Plan (Z.AI / 智谱):
 //                  GET {glmBaseUrl}/api/monitor/usage/quota/limit with a Bearer
 //                  key; CREDIT_LIMIT / TOKENS_LIMIT rows carry the rolling 5h
@@ -40,6 +41,7 @@ import path from "node:path";
 
 const DEFAULT_TIMEOUT_MS = 15000;
 const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
+const DEFAULT_MINIMAX_BASE_URL = "https://api.minimax.cn";
 const DEFAULT_OPENCODE_BASE_URL = "https://opencode.ai/zen/go/v1/usage";
 const DEFAULT_AI302_BASE_URL = "https://api.302.ai";
 // GLM Coding Plan: the CN subscription lives on bigmodel.cn, the international
@@ -52,15 +54,24 @@ const DEFAULT_KIMI_OAUTH_HOST = "https://auth.kimi.com";
 // only ever REFRESHES existing login state, it never starts a login.
 const DEFAULT_KIMI_CLIENT_ID = "17e5f671-d194-4dfb-9706-5516cb48c098";
 
+const PROVIDER_NAMES = ["codex", "kimi", "glm", "deepseek", "ai302", "minimax", "opencodeGo"];
+
 export const Config = z.object({
+  // Fail closed, including deployments which do not apply schema defaults.
+  enabled: z.boolean().default(false),
+  autoPolling: z.boolean().default(false),
+  autoPollingProviders: z.array(z.union(PROVIDER_NAMES)).default([]),
   timeoutMs: z.number().default(DEFAULT_TIMEOUT_MS),
-  // 全局自动刷新间隔（毫秒）：host 侧定时器预热缓存，前端/工具读缓存即得。
-  // 0 = 关闭自动刷新。默认 2 分钟。
-  refreshIntervalMs: z.number().default(120000),
+  // Explicit opt-in only; no startup warmup, even when polling is enabled.
+  refreshIntervalMs: z.number().default(0),
+  // Refreshing Kimi rotates and writes CLI credentials. Separate opt-in.
+  allowKimiOAuthRefresh: z.boolean().default(false),
   deepseekBaseUrl: z.string().default(DEFAULT_DEEPSEEK_BASE_URL),
+  minimaxBaseUrl: z.string().default(DEFAULT_MINIMAX_BASE_URL),
   opencodeBaseUrl: z.string().default(DEFAULT_OPENCODE_BASE_URL),
   codexCli: z.string().default(DEFAULT_CODEX_CLI),
   deepseekApiKeyEnv: z.string().default("DEEPSEEK_API_KEY"),
+  minimaxApiKeyEnv: z.string().default("MINIMAX_API_KEY"),
   opencodeGoApiKeyEnv: z.string().default("OPENCODE_GO_API_KEY"),
   ai302BaseUrl: z.string().default(DEFAULT_AI302_BASE_URL),
   ai302ApiKeyEnv: z.string().default("AI_302_API_KEY"),
@@ -453,6 +464,221 @@ async function queryDeepSeek(ctx, config, timeoutMs) {
 }
 
 // ---------------------------------------------------------------------------
+// MiniMax provider
+//   - pay-as-you-go key : GET {origin}/account/query_balance    -> wallet balance
+//   - M Plan key        : GET {www origin}/v1/token_plan/remains -> quota windows
+// The key prefix picks the first endpoint; an answer that says "this key is the
+// other kind" retries the other endpoint.
+// ---------------------------------------------------------------------------
+
+/** The wallet endpoint lives on the API origin, not under /v1 or /anthropic. */
+export function minimaxBalanceUrl(baseUrl) {
+  const raw = String(baseUrl || DEFAULT_MINIMAX_BASE_URL).trim();
+  try {
+    const url = new URL(raw.includes("://") ? raw : `https://${raw}`);
+    return `${url.origin}/account/query_balance`;
+  } catch {
+    return `${DEFAULT_MINIMAX_BASE_URL}/account/query_balance`;
+  }
+}
+
+/**
+ * The documented quota endpoint lives on the www host (`www.minimax.io`,
+ * `www.minimax.cn`); a custom or proxy host is left alone.
+ */
+export function minimaxPlanUrl(baseUrl) {
+  const raw = String(baseUrl || DEFAULT_MINIMAX_BASE_URL).trim();
+  try {
+    const url = new URL(raw.includes("://") ? raw : `https://${raw}`);
+    if (/^api\.minimax/i.test(url.hostname)) url.hostname = `www.${url.hostname.slice(4)}`;
+    return `${url.origin}/v1/token_plan/remains`;
+  } catch {
+    return `${DEFAULT_MINIMAX_BASE_URL}/v1/token_plan/remains`;
+  }
+}
+
+/** M Plan (subscription) keys carry this prefix; anything else is pay-as-you-go. */
+export function minimaxKeyType(key) {
+  return typeof key === "string" && key.trim().toLowerCase().startsWith("sk-cp-")
+    ? "subscription"
+    : "standard";
+}
+
+/** MiniMax's international console bills in USD; China and legacy CN hosts use CNY. */
+function minimaxCurrency(baseUrl) {
+  try {
+    return new URL(baseUrl).hostname.endsWith(".io") ? "USD" : "CNY";
+  } catch {
+    return "CNY";
+  }
+}
+
+/** A wallet amount as a finite number, or null when the field is absent or unparsable. */
+function amountOf(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value !== "string" || value.trim() === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Pay-as-you-go wallet: the available amount, plus a cash / voucher split when it reconciles. */
+async function minimaxWallet(url, key, timeoutMs) {
+  let body;
+  try {
+    const r = await fetchJson(
+      url,
+      { headers: { Authorization: `Bearer ${key}`, Accept: "application/json" } },
+      timeoutMs,
+    );
+    if (r.status === 401 || r.status === 403) return { kind: "balance", status: "error", error: "unauthorized" };
+    if (!r.ok) return { kind: "balance", status: "error", error: r.status ? `http-${r.status}` : "too-large" };
+    body = r.body || {};
+  } catch {
+    return { kind: "balance", status: "error", error: "network" };
+  }
+  const code = Number(body.base_resp?.status_code || 0);
+  if (code === 1004) return { kind: "balance", status: "error", error: "unauthorized" };
+  if (code !== 0) return { kind: "balance", status: "error", error: `api-${code}` };
+  const available = balanceLabel(body.available_amount);
+  // 可用额度 = 现金 + 代金券 + 授信 − 欠费。只有授信与欠费都为 0、且现金与代金券
+  // 相加等于可用额度时，才报「充值 / 赠金」明细；否则只报可用额度，避免明细
+  // 加不出总数。
+  const cash = amountOf(body.cash_balance);
+  const voucher = amountOf(body.voucher_balance);
+  const credit = amountOf(body.credit_balance);
+  const owed = amountOf(body.owed_amount);
+  const exact = cash !== null && voucher !== null
+    && (credit === null || credit === 0) && (owed === null || owed === 0)
+    && Math.abs(cash + voucher - Number(available)) <= 0.01;
+  return {
+    kind: "balance",
+    status: "ok",
+    error: null,
+    balances: available === null ? [] : [{
+      currency: minimaxCurrency(url),
+      totalBalance: available,
+      grantedBalance: exact ? balanceLabel(body.voucher_balance) : null,
+      toppedUpBalance: exact ? balanceLabel(body.cash_balance) : null,
+    }],
+  };
+}
+
+/**
+ * Adapt `model_remains[]`: one row per model, each carrying its 5-hour and
+ * weekly windows. Only the percent fields are read — the count fields are zero
+ * in this shape and mean "used" on one endpoint and "remaining" on another.
+ * With several models the tightest row wins and keeps its own reset time; a
+ * window the console marks as unlimited (status 3) is left out.
+ */
+export function adaptMiniMaxPlan(body) {
+  const rows = Array.isArray(body?.model_remains) ? body.model_remains : [];
+  const windows = [];
+  for (const [name, percentKey, statusKey, resetKey, seconds] of [
+    ["5h", "current_interval_remaining_percent", "current_interval_status", "end_time", 5 * 3600],
+    ["weekly", "current_weekly_remaining_percent", "current_weekly_status", "weekly_end_time", 7 * 86400],
+  ]) {
+    let tightest = null;
+    for (const row of rows) {
+      if (!row || typeof row !== "object" || Number(row[statusKey]) === 3) continue;
+      const remaining = amountOf(row[percentKey]);
+      if (remaining === null) continue;
+      if (tightest === null || remaining < tightest.remaining) {
+        tightest = { remaining, resetAt: row[resetKey] };
+      }
+    }
+    if (tightest === null) continue;
+    const remaining = Math.max(0, Math.min(100, tightest.remaining));
+    windows.push({
+      name,
+      usedPercent: Math.round(100 - remaining),
+      resetsAt: toIsoFromMs(tightest.resetAt),
+      limitWindowSeconds: seconds,
+    });
+  }
+  return windows;
+}
+
+/** M Plan quota: rolling 5-hour and weekly windows. */
+async function minimaxPlan(url, key, timeoutMs) {
+  let body;
+  try {
+    const r = await fetchJson(
+      url,
+      { headers: { Authorization: `Bearer ${key}`, Accept: "application/json" } },
+      timeoutMs,
+    );
+    if (r.status === 401 || r.status === 403) return { kind: "subscription", status: "error", error: "unauthorized" };
+    if (!r.ok) return { kind: "subscription", status: "error", error: r.status ? `http-${r.status}` : "too-large" };
+    body = r.body || {};
+  } catch {
+    return { kind: "subscription", status: "error", error: "network" };
+  }
+  const code = Number(body.base_resp?.status_code || 0);
+  const message = String(body.base_resp?.status_msg || "").toLowerCase();
+  if (code === 1004) return { kind: "subscription", status: "error", error: "unauthorized" };
+  if (code === 2062 || message.includes("no active token plan")) {
+    return { kind: "subscription", status: "error", error: "no-subscription" };
+  }
+  if (code !== 0) return { kind: "subscription", status: "error", error: `api-${code}` };
+  const windows = adaptMiniMaxPlan(body);
+  return windows.length
+    ? { kind: "subscription", status: "ok", error: null, plan: null, windows }
+    : { kind: "subscription", status: "error", error: "no-windows" };
+}
+
+export async function queryMiniMax(ctx, config, timeoutMs) {
+  const key = await resolveKeyAny(ctx, [
+    config.minimaxApiKeyEnv,
+    "MINIMAX_API_KEY",
+    "MINIMAX_API_API_KEY",
+  ]);
+  if (!key) {
+    return {
+      kind: "balance",
+      status: "not-configured",
+      keyConfigured: false,
+      error: "no-api-key",
+      available: null,
+      balances: [],
+    };
+  }
+  const base = config.minimaxBaseUrl;
+  const subscription = minimaxKeyType(key) === "subscription";
+  const first = subscription
+    ? await minimaxPlan(minimaxPlanUrl(base), key, timeoutMs)
+    : await minimaxWallet(minimaxBalanceUrl(base), key, timeoutMs);
+  // 只在答案表明「这把 key 其实是另一种」时再试另一个接口：订阅 key 没有生效中的
+  // 套餐，或钱包接口拒绝了按量 key（可能是前缀变了的订阅 key）。
+  const retry = subscription
+    ? first.error === "no-subscription" || first.error === "no-windows"
+    : first.error === "unauthorized";
+  const second = retry
+    ? await (subscription
+        ? minimaxWallet(minimaxBalanceUrl(base), key, timeoutMs)
+        : minimaxPlan(minimaxPlanUrl(base), key, timeoutMs))
+    : first;
+  const result = second.status === "ok" ? second : first;
+  if (result.kind === "subscription") {
+    return {
+      kind: "subscription",
+      status: result.status,
+      keyConfigured: true,
+      error: result.error,
+      plan: result.plan ?? null,
+      windows: result.windows || [],
+    };
+  }
+  return {
+    kind: "balance",
+    status: result.status,
+    keyConfigured: true,
+    error: result.error,
+    available: null,
+    balances: result.balances || [],
+  };
+}
+
+// ---------------------------------------------------------------------------
 // 302.AI provider: GET {base}/dashboard/balance
 // ---------------------------------------------------------------------------
 
@@ -703,6 +929,28 @@ async function readKimiCredentials() {
 }
 
 /**
+ * Whether the stored access token has lapsed. The token lives ~15 minutes and
+ * the kimi CLI rotates it on its own, so this is a fact about the FILE, not
+ * about the login: an expired token only means "cannot query right now", never
+ * "the session is gone".
+ */
+const KIMI_EXPIRY_SKEW_MS = 30000;
+
+function kimiTokenExpired(creds) {
+  const expiresAtMs = creds && typeof creds.expires_at === "number" ? creds.expires_at * 1000 : 0;
+  return Date.now() > expiresAtMs - KIMI_EXPIRY_SKEW_MS;
+}
+
+/**
+ * Local-only probe: is the CLI's stored Kimi token usable right now? Reads the
+ * credential file; never talks to the network and never writes anything.
+ */
+async function kimiTokenUsable() {
+  const stored = await readKimiCredentials();
+  return !!stored && !kimiTokenExpired(stored.creds);
+}
+
+/**
  * Refresh the access token through the CLI's OAuth host and persist the
  * rotated tokens back to the credential file (atomically), so the CLI keeps
  * working with the same state.
@@ -899,8 +1147,10 @@ export async function queryKimi(ctx, config, timeoutMs) {
     return { status: "not-configured", keyConfigured: false, error: "no-credentials", plan: null, windows: [] };
   }
   let creds = stored.creds;
-  const expiresAtMs = typeof creds.expires_at === "number" ? creds.expires_at * 1000 : 0;
-  if (Date.now() > expiresAtMs - 30000) {
+  if (kimiTokenExpired(creds)) {
+    if (config.allowKimiOAuthRefresh !== true) {
+      return { status: "error", keyConfigured: true, error: "oauth-refresh-disabled", plan: null, windows: [] };
+    }
     const refreshed = await refreshKimiCredentials(stored, config, timeoutMs);
     if (!refreshed.ok) {
       const loginExpired = refreshed.error === "login-expired";
@@ -1025,6 +1275,9 @@ export function summarizeResult(result) {
   sub("GLM Coding Plan", p.glm);
   bal("DeepSeek", p.deepseek);
   bal("302.AI", p.ai302);
+  // MiniMax 跟随 key 类型：按量 key 是钱包余额，订阅 key 是套餐额度窗口。
+  if (p.minimax?.kind === "subscription") sub("MiniMax", p.minimax);
+  else bal("MiniMax", p.minimax);
   sub("OpenCode Go", p.opencodeGo);
   return lines.join("\n");
 }
@@ -1037,8 +1290,17 @@ const PROVIDER_DEFAULTS = {
   glm: { kind: "subscription", status: "skipped", keyConfigured: false, error: null, plan: null, windows: [] },
   deepseek: { kind: "balance", status: "skipped", keyConfigured: false, error: null, available: null, balances: [] },
   ai302: { kind: "balance", status: "skipped", keyConfigured: false, error: null, available: null, balances: [] },
+  minimax: { kind: "balance", status: "skipped", keyConfigured: false, error: null, available: null, balances: [] },
   opencodeGo: { kind: "subscription", status: "skipped", keyConfigured: false, error: null, plan: null, windows: [] },
 };
+
+function selectProviders(filter) {
+  if (filter == null) return [...PROVIDER_NAMES];
+  if (!Array.isArray(filter) || filter.some((name) => !PROVIDER_NAMES.includes(name))) {
+    throw new TypeError("Invalid quota provider filter");
+  }
+  return PROVIDER_NAMES.filter((name) => filter.includes(name));
+}
 
 export class AiQuotaGateway extends TypertRemoteService {
   static inject = ["tools"];
@@ -1047,29 +1309,29 @@ export class AiQuotaGateway extends TypertRemoteService {
   constructor(ctx, config) {
     super(ctx, "aiQuota");
     this.config = config ?? {};
-    this._cache = null;    // 最近一次全量查询结果（调度器每 refreshIntervalMs 刷新）
-    this._inflight = null; // 并发去重：同时进行的强制刷新共享同一次查询
+    this._cache = new Map();    // provider -> { value, fetchedAt }
+    this._inflight = new Map(); // provider-scoped deduplication, never expands a filter
+    this._disposed = false;
 
-    const intervalMs = this.config.refreshIntervalMs ?? 120000;
-    if (intervalMs > 0) {
-      ctx.effect(() => {
-        const tick = () => this._refresh().catch(() => {});
-        const timer = setInterval(tick, intervalMs);
+    const intervalMs = this.config.refreshIntervalMs ?? 0;
+    const pollingProviders = selectProviders(this.config.autoPollingProviders ?? []);
+    ctx.effect(() => {
+      let timer;
+      if (this.config.enabled === true && this.config.autoPolling === true &&
+          Number.isFinite(intervalMs) && intervalMs >= 1000 && intervalMs <= 2147483647 &&
+          pollingProviders.length > 0) {
+        timer = setInterval(() => {
+          if (this.config.autoPolling !== true) return;
+          return this.refresh(pollingProviders).catch(() => {});
+        }, intervalMs);
         timer.unref?.();
-        // 启动预热必须等 credentials 服务就绪。resolveKey() 会把「服务还没加载」
-        // 读成「没有 key」，于是 deepseek / 302.AI / GLM 会在重启后的第一个
-        // refreshIntervalMs 里一直显示「未配置 API Key」——错的是快照，不是配置。
-        // ctx.inject 在服务可用时触发（已就绪则立即触发）；没有 credentials 的
-        // 独立部署由第一个定时 tick 和 query() 的按需刷新兜底。
-        const fiber = ctx.inject(["credentials"], () => {
-          tick();
-        });
-        return () => {
-          clearInterval(timer);
-          fiber?.dispose?.();
-        };
-      });
-    }
+      }
+      // No credential-service injection or initial tick: loading is inert.
+      return () => {
+        this._disposed = true;
+        if (timer) clearInterval(timer);
+      };
+    });
 
     const self = this;
     const timeoutMs = this.config.timeoutMs || DEFAULT_TIMEOUT_MS;
@@ -1077,12 +1339,12 @@ export class AiQuotaGateway extends TypertRemoteService {
       defineTool({
         name: "query_ai_quota",
         description:
-          "Query the user's AI subscription balances and usage. Codex (rate-limit windows from the local codex CLI app-server), Kimi Code (quota windows via the CLI's OAuth login state), GLM Coding Plan from Z.AI / 智谱 (5-hour token cycle, weekly quota, monthly MCP budget), DeepSeek API balance, 302.AI balance, and OpenCode Go plan usage. Returns per-provider status, usage percentages, reset times, and balances. Never returns API keys. Providers with no key or missing CLI report a clear status instead of failing the whole query.",
+          "Query the user's AI subscription balances and usage. Codex (rate-limit windows from the local codex CLI app-server), Kimi Code (quota windows via the CLI's OAuth login state), GLM Coding Plan from Z.AI / 智谱 (5-hour token cycle, weekly quota, monthly MCP budget), DeepSeek API balance, 302.AI balance, MiniMax (API wallet balance for a pay-as-you-go key, M Plan quota windows for a subscription key), and OpenCode Go plan usage. Returns per-provider status, usage percentages, reset times, and balances. Never returns API keys. Providers with no key or missing CLI report a clear status instead of failing the whole query.",
         parameters: {
           providers: {
             type: "array",
-            items: { type: "string", enum: ["codex", "kimi", "glm", "deepseek", "ai302", "opencodeGo"] },
-            description: "Optional: only query these providers. Defaults to all six.",
+            items: { type: "string", enum: ["codex", "kimi", "glm", "deepseek", "ai302", "minimax", "opencodeGo"] },
+            description: "Optional: only query these providers. Defaults to all seven.",
           },
         },
         output: {
@@ -1091,64 +1353,83 @@ export class AiQuotaGateway extends TypertRemoteService {
         },
         timeoutMs: Math.max(timeoutMs * 2, 30000),
         async execute(args) {
-          return self.query(args && Array.isArray(args.providers) ? args.providers : null);
+          return self.refresh(args?.providers);
         },
       }),
     );
   }
 
-  /** Remote method: 设置页/chip 的读取入口。有缓存直接给（调度器保鲜），否则先刷新。 */
+  /**
+   * Cache-only Remote read, plus one narrow self-heal (see
+   * {@link AiQuotaGateway#_healKimiVerdict}).
+   */
   async query(filter) {
-    if (!this._cache) {
-      try {
-        await this._refresh();
-      } catch {
-        /* fall through: _queryAll 自身不会因单 provider 失败而 reject */
-      }
-    }
-    const full = this._cache || (await this._queryAll(null));
-    return this._view(full, filter);
+    const want = selectProviders(filter);
+    await this._healKimiVerdict(want);
+    return this._view(want);
   }
 
-  /** Remote method: 手动刷新按钮。强制全量查询（并发调用去重为一次）。 */
+  /**
+   * "oauth-refresh-disabled" is a LOCAL verdict about a ~15-minute token that
+   * the kimi CLI rotates by itself. Serving it for the cache's lifetime reports
+   * a perfectly healthy login as dead until someone clicks refresh, so a cache
+   * read re-checks the credential file first: while the token is still expired
+   * the verdict stands and nothing leaves the machine, and only once that file
+   * proves the token is back does the provider get queried for real.
+   */
+  async _healKimiVerdict(want) {
+    if (this.config.enabled !== true || this._disposed) return;
+    const stale = want.filter((name) => this._cache.get(name)?.value?.error === "oauth-refresh-disabled");
+    if (stale.length === 0) return;
+    if (!(await kimiTokenUsable())) return;
+    await Promise.all(stale.map((name) => this._refreshProvider(name)));
+  }
+
+  /** Explicit manual/tool refresh (or explicitly opted-in host polling). */
   async refresh(filter) {
-    const full = await this._refresh();
-    return this._view(full, filter);
+    const want = selectProviders(filter);
+    if (this.config.enabled !== true || this._disposed) return this._view(want);
+    await Promise.all(want.map((name) => this._refreshProvider(name)));
+    return this._view(want);
   }
 
-  /** 全量查询并写入缓存；并发调用共享同一次执行。 */
-  _refresh() {
-    if (!this._inflight) {
-      this._inflight = this._queryAll(null)
+  _refreshProvider(name) {
+    if (!this._inflight.has(name)) {
+      const pending = this._queryAll([name])
         .then((result) => {
-          this._cache = result;
-          return result;
+          if (!this._disposed) this._cache.set(name, {
+            value: result.providers[name], fetchedAt: result.fetchedAt,
+          });
         })
-        .finally(() => {
-          this._inflight = null;
-        });
+        .finally(() => this._inflight.delete(name));
+      this._inflight.set(name, pending);
     }
-    return this._inflight;
+    return this._inflight.get(name);
   }
 
-  /** 从全量结果裁剪出 filter 视图（未请求的 provider 以默认形状填充）。 */
-  _view(full, filter) {
-    if (!Array.isArray(filter)) return full;
+  _view(want) {
     const providers = {};
-    for (const name of Object.keys(PROVIDER_DEFAULTS)) {
-      providers[name] = filter.includes(name)
-        ? full.providers[name]
-        : { ...PROVIDER_DEFAULTS[name] };
+    const timestamps = [];
+    for (const name of PROVIDER_NAMES) {
+      const selected = want.includes(name);
+      const disabled = this.config.enabled !== true || this._disposed;
+      const record = selected && !disabled ? this._cache.get(name) : null;
+      providers[name] = record ? record.value : {
+        ...PROVIDER_DEFAULTS[name],
+        ...(selected && disabled ? { status: "disabled", error: "plugin-disabled" } : {}),
+      };
+      if (record) timestamps.push(record.fetchedAt);
     }
-    return { fetchedAt: full.fetchedAt, providers };
+    // Partial refreshes must not pretend that older providers were refreshed.
+    // Empty string denotes no fetched snapshot, not "just queried".
+    return { fetchedAt: timestamps.sort()[0] || "", providers };
   }
 
   async _queryAll(filter) {
     const timeoutMs = this.config.timeoutMs || DEFAULT_TIMEOUT_MS;
-    const ALL = ["codex", "kimi", "glm", "deepseek", "ai302", "opencodeGo"];
-    const want = Array.isArray(filter)
-      ? ALL.filter((name) => filter.includes(name))
-      : ALL;
+    const ALL = PROVIDER_NAMES;
+    const want = selectProviders(filter);
+    if (this.config.enabled !== true || this._disposed) return this._view(want);
     const tasks = [];
     for (const name of want) {
       if (name === "codex") tasks.push(["codex", codexRateLimits(this.config.codexCli || DEFAULT_CODEX_CLI, timeoutMs)]);
@@ -1156,6 +1437,7 @@ export class AiQuotaGateway extends TypertRemoteService {
       else if (name === "glm") tasks.push(["glm", queryGlm(this.ctx, this.config, timeoutMs)]);
       else if (name === "deepseek") tasks.push(["deepseek", queryDeepSeek(this.ctx, this.config, timeoutMs)]);
       else if (name === "ai302") tasks.push(["ai302", query302AI(this.ctx, this.config, timeoutMs)]);
+      else if (name === "minimax") tasks.push(["minimax", queryMiniMax(this.ctx, this.config, timeoutMs)]);
       else tasks.push(["opencodeGo", queryOpencodeGo(this.ctx, this.config, timeoutMs)]);
     }
 
@@ -1168,7 +1450,7 @@ export class AiQuotaGateway extends TypertRemoteService {
       const raw = ok ? outcome.value : { status: "error", error: "internal" };
       if (name === "codex") {
         const c = ok ? normalizeCodex(raw) : raw;
-        providers.codex = { ...base, status: c.status, error: c.error, plan: c.plan, windows: toSubscriptionWindows(c.windows) };
+        providers.codex = { ...base, status: c.status, error: c.error, plan: c.plan ?? null, windows: toSubscriptionWindows(c.windows) };
       } else if (name === "kimi") {
         providers.kimi = { ...base, status: raw.status, keyConfigured: raw.keyConfigured ?? false, error: raw.error, plan: raw.plan ?? null, windows: toSubscriptionWindows(raw.windows) };
       } else if (name === "glm") {
@@ -1177,6 +1459,13 @@ export class AiQuotaGateway extends TypertRemoteService {
         providers.deepseek = { ...base, status: raw.status, keyConfigured: raw.keyConfigured ?? false, error: raw.error, available: raw.available ?? null, balances: toBalanceInfos(raw.balances) };
       } else if (name === "ai302") {
         providers.ai302 = { ...base, status: raw.status, keyConfigured: raw.keyConfigured ?? false, error: raw.error, available: raw.available ?? null, balances: toBalanceInfos(raw.balances) };
+      } else if (name === "minimax") {
+        providers.minimax = raw.kind === "subscription"
+          ? {
+              kind: "subscription", status: raw.status, keyConfigured: raw.keyConfigured ?? false,
+              error: raw.error, plan: raw.plan ?? null, windows: toSubscriptionWindows(raw.windows),
+            }
+          : { ...base, status: raw.status, keyConfigured: raw.keyConfigured ?? false, error: raw.error, available: raw.available ?? null, balances: toBalanceInfos(raw.balances) };
       } else {
         providers.opencodeGo = { ...base, status: raw.status, keyConfigured: raw.keyConfigured ?? false, error: raw.error, plan: raw.plan ?? null, windows: toSubscriptionWindows(raw.windows) };
       }

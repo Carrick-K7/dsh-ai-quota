@@ -7,7 +7,7 @@
 // conversion layer:
 //   - subscription providers (codex / kimi / opencodeGo): windows[] with
 //     usedPercent + remainingPercent + resetsAt
-//   - balance providers (deepseek / ai302): balances[] with remainingAmount
+//   - balance providers (deepseek / ai302 / minimax): balances[] with remainingAmount
 //     numeric plus string breakdown (total / granted / topped-up); 302.AI
 //     returns no currency, so its currency field is null.
 import { z } from "zod";
@@ -63,11 +63,14 @@ const resultSchema = z.object({
     glm: keyedSubscriptionProvider,
     deepseek: deepseekProvider,
     ai302: deepseekProvider,
+    // MiniMax follows its key: a pay-as-you-go key yields a wallet balance, an
+    // M Plan key yields quota windows.
+    minimax: z.union([deepseekProvider, keyedSubscriptionProvider]),
     opencodeGo: keyedSubscriptionProvider,
   }),
 });
 
-const providersFilter = z.array(z.string()).nullable().optional();
+const providersFilter = z.array(z.enum(["codex", "kimi", "glm", "deepseek", "ai302", "minimax", "opencodeGo"])).nullable().optional();
 
 export const TYPERT = {
   package: "dsh-ai-quota",
@@ -85,17 +88,18 @@ export const TYPERT = {
           name: "filter",
           wire: "filter",
           source: "json",
+          acceptsUndefined: true,
           codec: {
             mode: "strict",
             typeSymbol: "dsh-ai-quota#ProvidersFilter",
-            schema: providersFilter,
+            create: () => providersFilter,
           },
         },
       ],
       result: {
         mode: "strict",
         typeSymbol: "dsh-ai-quota#AiQuotaResult",
-        schema: resultSchema,
+        create: () => resultSchema,
       },
     },
     {
@@ -109,17 +113,18 @@ export const TYPERT = {
           name: "filter",
           wire: "filter",
           source: "json",
+          acceptsUndefined: true,
           codec: {
             mode: "strict",
             typeSymbol: "dsh-ai-quota#ProvidersFilter",
-            schema: providersFilter,
+            create: () => providersFilter,
           },
         },
       ],
       result: {
         mode: "strict",
         typeSymbol: "dsh-ai-quota#AiQuotaResult",
-        schema: resultSchema,
+        create: () => resultSchema,
       },
     },
   ],

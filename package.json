@@ -1,10 +1,11 @@
 {
   "name": "dsh-ai-quota",
-  "version": "0.11.4",
+  "version": "0.13.0-local.022rc5.1",
   "scripts": {
-    "test": "node --test test-client-refresh.mjs"
+    "test": "node --test test-client-refresh.mjs test-minimax.mjs",
+    "check": "node --check index.js && node --check client.js && node --check typert.host.js"
   },
-  "description": "DeepSeek Harness plugin: query AI subscription quotas & balances (Codex, Kimi, GLM Coding Plan, DeepSeek, 302.AI, OpenCode Go) as a model tool and a Settings page",
+  "description": "DeepSeek Harness plugin: query AI subscription quotas & balances (Codex, Kimi, GLM Coding Plan, DeepSeek, 302.AI, MiniMax, OpenCode Go) as a model tool and a Settings page",
   "license": "MIT",
   "keywords": [
     "deepseek-harness",
@@ -13,6 +14,7 @@
     "codex",
     "kimi",
     "deepseek",
+    "minimax",
     "opencode-go",
     "glm",
     "zai",
@@ -31,7 +33,10 @@
     "cordis.patch.yml",
     "README.md",
     "README.zh-CN.md",
-    "LICENSE"
+    "LICENSE",
+    "COMPATIBILITY-RC2.md",
+    "COMPATIBILITY-021RC1.md",
+    "COMPATIBILITY-022RC1.md"
   ],
   "exports": {
     ".": "./index.js",
@@ -59,11 +64,11 @@
   },
   "peerDependencies": {
     "react": "^18.2.0",
-    "@deepseek-ai/cordis": "^4.0.1",
-    "@deepseek-ai/schemastery": "^3.18.1",
-    "@deepseek-ai/dsh-tools": "^0.1.0-rc.6",
-    "@deepseek-ai/dsh-typert-protocol": "^0.1.0-rc.6",
-    "@deepseek-ai/dsh-credentials": "^0.1.0-rc.6"
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/schemastery": "~3.19.0",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-typert-protocol": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-credentials": "0.2.2-rc.5"
   },
   "author": "Carrick-K7",
   "repository": {

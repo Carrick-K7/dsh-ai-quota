@@ -137,10 +137,10 @@ function fakeReact() {
   return { React, mount };
 }
 
-function fixture(time, amount = '42.00') {
+function fixture(time, amount = '42.00', currency = 'USD') {
   const balance = {
     kind: 'balance', status: 'ok', error: null, keyConfigured: true, available: true,
-    balances: [{ currency: 'USD', totalBalance: amount, grantedBalance: '0', toppedUpBalance: amount, remainingAmount: Number(amount) }],
+    balances: [{ currency, totalBalance: amount, grantedBalance: '0', toppedUpBalance: amount, remainingAmount: Number(amount) }],
   };
   const subscription = () => ({
     kind: 'subscription', status: 'ok', error: null, keyConfigured: true, plan: 'synthetic',
@@ -150,7 +150,7 @@ function fixture(time, amount = '42.00') {
     ok: true,
     value: {
       fetchedAt: new Date(time).toISOString(),
-      providers: { codex: subscription(), kimi: subscription(), glm: subscription(), opencodeGo: subscription(), deepseek: balance, ai302: balance },
+      providers: { codex: subscription(), kimi: subscription(), glm: subscription(), opencodeGo: subscription(), deepseek: balance, ai302: balance, minimax: balance },
     },
   };
 }
@@ -235,7 +235,7 @@ function context(h, refresh, { models = true, mountReady = Promise.resolve() } =
     sessions: { subagentAddress: () => undefined },
     inject(_dependencies, execute) { if (models) execute(ctx); },
   };
-  return { ctx, entries, calls, dispose() { for (const dispose of [...disposers].reverse()) dispose(); } };
+  return { ctx, entries, calls, directoryState, dispose() { for (const dispose of [...disposers].reverse()) dispose(); } };
 }
 
 function nodes(tree, predicate) {
@@ -599,4 +599,37 @@ test('Panel and Chip manual refresh actions deduplicate and update both subscrib
   assert(text(chip.render()).includes('$21.00'));
   assert.equal(props.quota.getSnapshot().refreshing, false);
   assert.equal(owner.calls.query, 0);
+});
+
+test('MiniMax provider routes and opaque aliases resolve to the MiniMax wallet', () => {
+  const h = harness();
+  assert.equal(h.exports.resolveQuotaProvider('minimax-api', []), 'minimax');
+  assert.equal(h.exports.resolveQuotaProvider('custom-m4-route', [
+    { id: 'custom-m4-route', name: 'MiniMax CN' },
+  ]), 'minimax');
+  assert.equal(h.exports.resolveQuotaProvider('custom-m4-route', []), null);
+});
+
+test('MiniMax balance reaches the settings panel and the composer chip', async t => {
+  const h = harness();
+  const owner = context(h, () => fixture(h.clock.now, '74.85', 'CNY'));
+  owner.directoryState.current = { provider: 'minimax-api' };
+  h.exports.apply(owner.ctx); t.after(() => owner.dispose());
+  await flush();
+  const panelEntry = owner.entries.find(entry => entry.options.id === 'ai-quota');
+  const chipEntry = owner.entries.find(entry => entry.options.name === 'conversation.composer.dock');
+  const panel = h.renderer.mount(panelEntry.Component, panelEntry.options.inject());
+  const chip = h.renderer.mount(chipEntry.Component, chipEntry.options.inject('synthetic-session'));
+  t.after(() => { panel.unmount(); chip.unmount(); });
+
+  const minimax = nodes(panel.render(), node => node.props.name === 'minimax')[0];
+  assert(minimax, 'the settings page lists MiniMax');
+  assert.equal(minimax.props.value.status, 'ok');
+  const headExtra = minimax.props.headExtra;
+  assert.strictEqual(headExtra.props.value, minimax.props.value, 'the amount reads the MiniMax entry');
+  const head = text(headExtra.type(headExtra.props));
+  assert(head.includes('¥') && head.includes('74.85'), 'the panel shows the CNY amount, got ' + JSON.stringify(head));
+
+  const chipText = text(chip.render());
+  assert(chipText.includes('MiniMax') && chipText.includes('¥74.85'), 'the chip follows the minimax route');
 });
