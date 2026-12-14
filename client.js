@@ -34,7 +34,9 @@ window.__ModuleLoader__.load({
       providerMinimax: "MiniMax",
       providerOpencodeGo: "OpenCode Go",
       statusNotConfigured: "未配置 API Key",
-      statusNotInstalled: "未安装 codex CLI",
+      statusNotInstalled: "请登录 DSH 的 Codex 订阅，或安装并登录 Codex CLI。",
+      codexSubscriptionLogin: "请在「设置 → Codex 订阅」重新登录，然后刷新额度。",
+      codexCliLogin: "Codex CLI 登录已失效。请在运行 DSH 的机器上执行 codex login，然后刷新额度。",
       statusError: "查询失败",
       pluginDisabled: "额度查询已禁用；需在插件配置中显式设置 enabled: true 后手动刷新。",
       // 登录态（refresh token）没坏，只是 15 分钟的访问令牌到期而刷新被关掉：
@@ -89,7 +91,9 @@ window.__ModuleLoader__.load({
       providerMinimax: "MiniMax",
       providerOpencodeGo: "OpenCode Go",
       statusNotConfigured: "API key not configured",
-      statusNotInstalled: "codex CLI not installed",
+      statusNotInstalled: "Sign in to Codex Subscription in DSH or install and sign in to the Codex CLI.",
+      codexSubscriptionLogin: "Sign in again under Settings → Codex Subscription, then refresh your quota.",
+      codexCliLogin: "Codex CLI login expired. Run codex login on the DSH host, then refresh your quota.",
       statusError: "Query failed",
       pluginDisabled: "Quota queries are disabled; explicitly set enabled: true in plugin config, then refresh manually.",
       // The login (refresh token) is fine — only the 15-minute access token lapsed
@@ -455,6 +459,8 @@ window.__ModuleLoader__.load({
     function errorText(value, t, name) {
       const e = value.error || "";
       if (value.status === "disabled") return t("pluginDisabled");
+      if (e === "codex-subscription-login-required") return t("codexSubscriptionLogin");
+      if (e === "codex-cli-login-required") return t("codexCliLogin");
       if (e === "oauth-refresh-disabled") return t("oauthRefreshDisabled");
       if (value.status === "not-configured") {
         if (name === "deepseek") return t("noApiKeyDeepseek");
@@ -567,13 +573,19 @@ window.__ModuleLoader__.load({
     const CACHE_KEY = "dsh-ai-quota.cache.v1";
     const PROVIDER_NAMES = ["codex", "kimi", "glm", "opencodeGo", "deepseek", "ai302", "minimax"];
 
+    // Browser storage has no DSH account/peer identity. Never restore a previous
+    // account's Codex usage (including from older versions), or persist new ones.
+    function cacheableProviders({ codex, ...others }) {
+      return others;
+    }
+
     function loadCache() {
       try {
         const raw = window.localStorage.getItem(CACHE_KEY);
         if (!raw) return null;
         const parsed = JSON.parse(raw);
         if (parsed && parsed.fetchedAt && parsed.providers && typeof parsed.providers === "object") {
-          return parsed;
+          return { fetchedAt: parsed.fetchedAt, providers: cacheableProviders(parsed.providers) };
         }
       } catch {
         /* ignore */
@@ -581,9 +593,9 @@ window.__ModuleLoader__.load({
       return null;
     }
 
-    function saveCache(value) {
+    function saveCache({ fetchedAt, providers }) {
       try {
-        window.localStorage.setItem(CACHE_KEY, JSON.stringify(value));
+        window.localStorage.setItem(CACHE_KEY, JSON.stringify({ fetchedAt, providers: cacheableProviders(providers) }));
       } catch {
         /* ignore */
       }
@@ -631,7 +643,8 @@ window.__ModuleLoader__.load({
             const providers = { ...snapshot.providers };
             for (const name of PROVIDER_NAMES) {
               const value = result.value.providers[name];
-              if (value && value.status !== "skipped") providers[name] = value;
+              // On refresh(null), skipped Codex means the caller lost access.
+              if (value && (name === "codex" || value.status !== "skipped")) providers[name] = value;
             }
             const fetchedAt = result.value.fetchedAt || snapshot.fetchedAt;
             saveCache({ fetchedAt, providers });

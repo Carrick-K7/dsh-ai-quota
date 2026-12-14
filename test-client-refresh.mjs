@@ -392,6 +392,26 @@ test('cached data is seeded immediately and skipped providers do not erase last 
   assert.equal(JSON.parse(h.storage.get(CACHE_KEY)).fetchedAt, new Date(h.clock.now).toISOString());
 });
 
+test('Codex never restores another login from disk or keeps it on a skipped full refresh', async t => {
+  const h = harness(fixture(INITIAL_TIME - MINUTE).value);
+  let skipped = false;
+  const store = h.exports.createQuotaStore(() => {
+    const result = fixture(h.clock.now);
+    if (skipped) result.value.providers.codex = { status: 'skipped', windows: [] };
+    return result;
+  });
+  assert.equal(store.getSnapshot().providers.codex, undefined);
+  t.after(store.start());
+  await flush();
+  assert.equal(store.getSnapshot().providers.codex.status, 'ok');
+  assert.equal(JSON.parse(h.storage.get(CACHE_KEY)).providers.codex, undefined);
+  skipped = true;
+  await h.clock.advance(MINUTE);
+  assert.equal(store.getSnapshot().providers.codex.status, 'skipped');
+  assert.equal(store.getSnapshot().providers.codex.windows.length, 0);
+  assert.equal(store.getSnapshot().providers.kimi.status, 'ok');
+});
+
 test('unsubscribe removes a store listener without stopping the global scheduler', async t => {
   const h = harness(); let notifications = 0;
   const store = h.exports.createQuotaStore(() => fixture(h.clock.now));
@@ -599,6 +619,40 @@ test('Panel and Chip manual refresh actions deduplicate and update both subscrib
   assert(text(chip.render()).includes('$21.00'));
   assert.equal(props.quota.getSnapshot().refreshing, false);
   assert.equal(owner.calls.query, 0);
+});
+
+test('Codex chip uses only the account weekly window, not extra model limits', async t => {
+  const h = harness();
+  const data = fixture(h.clock.now);
+  const codex = data.value.providers.codex;
+  codex.windows.unshift({ ...codex.windows[0], name: 'Spark 7d', usedPercent: 98, remainingPercent: 2 });
+  const owner = context(h, () => data);
+  owner.directoryState.current = { provider: 'openai-codex' };
+  h.exports.apply(owner.ctx); t.after(() => owner.dispose());
+  await flush();
+  const entry = owner.entries.find(entry => entry.options.name === 'conversation.composer.dock');
+  const chip = h.renderer.mount(entry.Component, entry.options.inject('synthetic-session'));
+  t.after(() => chip.unmount());
+  const label = text(chip.render());
+  assert.match(label, /Codex.*7d.*12%/);
+  assert.doesNotMatch(label, /Spark|98%/);
+});
+
+for (const [error, hint] of [
+  ['codex-cli-login-required', /codex login/],
+  ['codex-subscription-login-required', /Settings → Codex Subscription/],
+]) test(`Codex settings explain how to renew the right login: ${error}`, async t => {
+  const h = harness();
+  const data = fixture(h.clock.now);
+  Object.assign(data.value.providers.codex, { status: 'error', error, windows: [] });
+  const owner = context(h, () => data);
+  h.exports.apply(owner.ctx); t.after(() => owner.dispose());
+  await flush();
+  const entry = owner.entries.find(entry => entry.options.id === 'ai-quota');
+  const panel = h.renderer.mount(entry.Component, entry.options.inject());
+  t.after(() => panel.unmount());
+  const block = nodes(panel.render(), node => node.props.name === 'codex')[0];
+  assert.match(text(block.type(block.props)), hint);
 });
 
 test('MiniMax provider routes and opaque aliases resolve to the MiniMax wallet', () => {

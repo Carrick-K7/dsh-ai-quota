@@ -42,7 +42,7 @@ dsh plugin --profile web add github:Carrick-K7/dsh-ai-quota
 | `autoPollingProviders` | `[]` | 允许 host 定时刷新的 provider |
 | `refreshIntervalMs` | `0` | host 定时器间隔（毫秒）；仅在 `enabled` 与 `autoPolling` 都为 `true` 时生效 |
 | `allowKimiOAuthRefresh` | `false` | 允许插件刷新 Kimi 的短效访问令牌（会写回 CLI 凭据文件） |
-| `codexCli` | `codex` | codex CLI 命令名或绝对路径 |
+| `codexCli` | `codex` | 默认优先使用 DSH 的当前 Codex 订阅。改为其他命令名或绝对路径后，仅使用指定的 CLI。 |
 | `deepseekApiKeyEnv` | `DEEPSEEK_API_KEY` | DSH 凭据引用名（回退同名环境变量） |
 | `minimaxApiKeyEnv` | `MINIMAX_API_KEY` | MiniMax 的 DSH 凭据引用名；也会尝试 `MINIMAX_API_API_KEY` |
 | `minimaxBaseUrl` | `https://api.minimax.cn` | MiniMax API 或控制台源站；自动去掉 `/v1`、`/anthropic` 后缀。国际站填 `https://api.minimax.io` |
@@ -68,13 +68,14 @@ dsh plugin --profile web add github:Carrick-K7/dsh-ai-quota
 - **DeepSeek / 302.AI / OpenCode Go**：优先走 DSH 凭据 seam 解析——`apiKeyEnv` 是凭据引用名（默认 `DEEPSEEK_API_KEY` / `AI_302_API_KEY` / `OPENCODE_GO_API_KEY`），因此配置在 DSH 的 key（如 `$DSH_HOME/.credentials.yaml`）优先；同名进程环境变量仅作兜底（非 DSH 独立部署）。OpenCode Go 额外回退 `~/.local/share/opencode/auth.json` 的 `opencode-go` 条目。
 - **MiniMax**：通过 DSH 凭据 seam 解析 API Key，默认引用 `MINIMAX_API_KEY`，同时兼容已有的 `MINIMAX_API_API_KEY`。查什么由 key 决定：M Plan 订阅 key（`sk-cp-…`）返回套餐的 5 小时与每周额度窗口，其他 key 返回钱包可用额度（现金 + 代金券 + 授信 − 欠费），只有现金与代金券相加等于可用额度时才附带这两项明细。对应接口表明这把 key 属于另一种时，自动改查另一个接口。钱包响应不带币种，按主机推断（`.io` → USD，其余 → CNY）。
 - **GLM Coding Plan**：同样走 DSH 凭据 seam，默认引用名 `ZAI_CODING_CN_API_KEY`，找不到时依次尝试 `ZAI_CODING_API_KEY`、`GLM_CODING_API_KEY`，所以国内版 / 国际版的 key 名都能直接用；国际版账号把 `glmBaseUrl` 改成 `https://api.z.ai`。
-- **Codex / Kimi**：无需 key，复用本地 CLI 登录态（codex 走 PATH 上的 CLI；Kimi 复用 Kimi Code CLI 的 OAuth 会话，过期自动续期，彻底失效时提示重新 `kimi login`）。
+- **Codex**：默认通过 `dsh-codex-subscription` 的进程内额度接口查询「设置 → Codex 订阅」当前选中的账号，不读取或复制它的 OAuth 凭据。仅在接口不存在或尚未登录时回退到本地 CLI。订阅查询出错时不会悄悄改查其他账号。订阅登录失效请在 DSH 重新登录；CLI 登录失效请在运行 DSH 的机器上执行 `codex login`。
+- **Kimi**：复用 Kimi Code CLI 的 OAuth 会话，彻底失效时请重新 `kimi login`。
 
 ## 各 provider 数据来源
 
 | Provider | 来源 |
 | --- | --- |
-| Codex | 本地 `codex app-server --stdio` JSON-RPC（`account/rateLimits/read`）— 5h / 7d 窗口 |
+| Codex | DSH `codex-subscription/usage` 或本地 `codex app-server --stdio`（`account/rateLimits/read`）— 5 小时、7 天和账号提供的其他独立额度 |
 | Kimi | `GET {kimiBaseUrl}/usages`（Kimi Code CLI 的 OAuth 登录态） |
 | GLM Coding Plan | `GET {glmBaseUrl}/api/monitor/usage/quota/limit`（Bearer key）— 5 小时额度周期 / 每周额度 / 每月 MCP 工具额度 |
 | DeepSeek | `GET {deepseekBaseUrl}/user/balance`（Bearer key） |

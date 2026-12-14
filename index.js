@@ -9,8 +9,8 @@
 //      so no @Remote decorator is required here.
 //
 // Providers:
-//   - Codex      : local `codex app-server --stdio` JSON-RPC (NDJSON),
-//                  account/rateLimits/read -> rolling windows (5h / 7d).
+//   - Codex      : active DSH Codex subscription (in-process usage RPC),
+//                  or the local CLI's account/rateLimits/read (5h / 7d).
 //   - Kimi       : GET {kimiBaseUrl}/usages with the Kimi Code CLI's OAuth
 //                  login state (~/.kimi-code/credentials), refreshing the
 //                  access token via {kimiOauthHost}/api/oauth/token when
@@ -34,6 +34,7 @@ import { TypertRemoteService } from "@deepseek-ai/dsh-typert-protocol";
 import { credentialRef } from "@deepseek-ai/dsh-credentials";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, statSync, readdirSync } from "node:fs";
 import { readFile, writeFile, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -231,7 +232,7 @@ function balanceLabel(value, max = 32) {
 }
 
 // ---------------------------------------------------------------------------
-// Codex provider: `codex app-server --stdio` JSON-RPC (newline-delimited JSON)
+// Codex provider: DSH subscription, with standalone Codex CLI support
 // ---------------------------------------------------------------------------
 
 function classifyCodexWindow(mins) {
@@ -297,6 +298,81 @@ function adaptCodexRateLimits(result) {
     }
   }
   return { plan, windows };
+}
+
+// The subscription's public projection uses seconds and a list of named groups.
+// Only the aggregate gets bare 5h/7d labels: the composer selects exactly "7d".
+function adaptCodexSubscription(usage) {
+  const windows = [];
+  for (const group of Array.isArray(usage?.rateLimits) ? usage.rateLimits : []) {
+    if (!Array.isArray(group?.windows)) continue;
+    const label = group.id === "codex" ? "" : `${safeLabel(group.name) || safeLabel(group.id) || "unknown"} `;
+    for (const w of group.windows) {
+      if (!Number.isSafeInteger(w?.windowSeconds) || w.windowSeconds <= 0 ||
+          !Number.isFinite(w.usedPercent) || w.usedPercent < 0 || w.usedPercent > 100) continue;
+      windows.push({
+        name: label + classifyCodexWindow(w.windowSeconds / 60),
+        usedPercent: w.usedPercent,
+        resetsAt: Number.isSafeInteger(w.resetsAt) ? toIso(w.resetsAt) : null,
+        limitWindowSeconds: w.windowSeconds,
+      });
+    }
+  }
+  if (!windows.length) return { kind: "error", error: "rate-limits-unavailable" };
+  return { kind: "ok", plan: safeLabel(usage.planType), windows };
+}
+
+// Dispatch only the fixed read-only route inside the Host. No network loopback,
+// browser cookies, or access to the subscription's rotating OAuth credentials.
+async function readCodexSubscription(connection, peer, signal) {
+  const method = "codex-subscription/usage";
+  const rpcId = randomUUID();
+  const request = new Request(`http://dsh.invalid/api/${method}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ type: "client-request", rpcId, method, payload: { force: true } }),
+    signal,
+  });
+  const response = await connection.createSharedFetchHandler("/api").fetch(request, peer);
+  if (response.status === 404) return null;
+  const envelope = response.ok ? await response.json() : null;
+  if (envelope?.type !== "server-response" || envelope.rpcId !== rpcId) {
+    return { kind: "error", error: "rate-limits-unavailable" };
+  }
+  const result = envelope.result;
+  if (result?.ok === true) return adaptCodexSubscription(result.value);
+  // An installed but unused plugin should not block a CLI login. Do not
+  // silently report a different account on renewal or transient failures.
+  if (result?.error?.message === "ChatGPT subscription is not signed in") return null;
+  const renew = result?.error?.message === "ChatGPT sign-in needs to be renewed";
+  return { kind: "error", error: renew ? "codex-subscription-login-required" : "rate-limits-unavailable" };
+}
+
+async function queryCodex(ctx, config, timeoutMs) {
+  const cli = config.codexCli || DEFAULT_CODEX_CLI;
+  // A custom CLI can explicitly select a different account or CODEX_HOME.
+  const connection = cli === DEFAULT_CODEX_CLI ? ctx.get("connection") : null;
+  if (!connection?.createSharedFetchHandler) return codexRateLimits(cli, timeoutMs);
+  const peer = ctx.invocation?.peer ?? connection.browserPeer;
+  const deadline = Date.now() + timeoutMs;
+  const controller = new AbortController();
+  let timer;
+  try {
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => {
+        resolve({ kind: "error", error: "timeout" });
+        controller.abort();
+      }, timeoutMs);
+    });
+    const result = await Promise.race([readCodexSubscription(connection, peer, controller.signal), timeout]);
+    if (result) return result;
+  } catch {
+    return { kind: "error", error: "rate-limits-unavailable" };
+  } finally {
+    clearTimeout(timer);
+  }
+  const remaining = deadline - Date.now();
+  return remaining > 0 ? codexRateLimits(cli, remaining) : { kind: "error", error: "timeout" };
 }
 
 /**
@@ -406,7 +482,12 @@ export function codexRateLimits(codexCli, timeoutMs) {
           !limits.result ||
           typeof limits.result !== "object"
         ) {
-          finish({ kind: "error", error: "rate-limits-unavailable" });
+          // The CLI can still report "logged in" after a failed refresh.
+          // Never forward its error text: it may include an HTTP body.
+          const message = limits?.error?.message;
+          const login = typeof message === "string" &&
+            /\b401\b|refresh[_ ]token (?:was )?(?:already used|expired|revoked)|not logged in|sign in again/i.test(message);
+          finish({ kind: "error", error: login ? "codex-cli-login-required" : "rate-limits-unavailable" });
           return;
         }
         finish({ kind: "ok", ...adaptCodexRateLimits(limits.result) });
@@ -1294,12 +1375,15 @@ const PROVIDER_DEFAULTS = {
   opencodeGo: { kind: "subscription", status: "skipped", keyConfigured: false, error: null, plan: null, windows: [] },
 };
 
-function selectProviders(filter) {
-  if (filter == null) return [...PROVIDER_NAMES];
+function selectProviders(filter, invocation) {
+  filter ??= PROVIDER_NAMES;
   if (!Array.isArray(filter) || filter.some((name) => !PROVIDER_NAMES.includes(name))) {
     throw new TypeError("Invalid quota provider filter");
   }
-  return PROVIDER_NAMES.filter((name) => filter.includes(name));
+  // The subscription route is owner-only. Enforce that before sharing either
+  // an in-flight request or an already cached snapshot with a Remote caller.
+  const owner = !invocation || invocation.peer?.principal?.kind === "owner";
+  return PROVIDER_NAMES.filter((name) => filter.includes(name) && (name !== "codex" || owner));
 }
 
 export class AiQuotaGateway extends TypertRemoteService {
@@ -1339,7 +1423,7 @@ export class AiQuotaGateway extends TypertRemoteService {
       defineTool({
         name: "query_ai_quota",
         description:
-          "Query the user's AI subscription balances and usage. Codex (rate-limit windows from the local codex CLI app-server), Kimi Code (quota windows via the CLI's OAuth login state), GLM Coding Plan from Z.AI / 智谱 (5-hour token cycle, weekly quota, monthly MCP budget), DeepSeek API balance, 302.AI balance, MiniMax (API wallet balance for a pay-as-you-go key, M Plan quota windows for a subscription key), and OpenCode Go plan usage. Returns per-provider status, usage percentages, reset times, and balances. Never returns API keys. Providers with no key or missing CLI report a clear status instead of failing the whole query.",
+          "Query the user's AI subscription balances and usage. Codex (quota windows for the active DSH subscription or local CLI), Kimi Code (quota windows via the CLI's OAuth login state), GLM Coding Plan from Z.AI / 智谱 (5-hour token cycle, weekly quota, monthly MCP budget), DeepSeek API balance, 302.AI balance, MiniMax (API wallet balance for a pay-as-you-go key, M Plan quota windows for a subscription key), and OpenCode Go plan usage. Returns per-provider status, usage percentages, reset times, and balances. Never returns API keys. Providers with no key or missing CLI report a clear status instead of failing the whole query.",
         parameters: {
           providers: {
             type: "array",
@@ -1364,7 +1448,7 @@ export class AiQuotaGateway extends TypertRemoteService {
    * {@link AiQuotaGateway#_healKimiVerdict}).
    */
   async query(filter) {
-    const want = selectProviders(filter);
+    const want = selectProviders(filter, this.ctx.invocation);
     await this._healKimiVerdict(want);
     return this._view(want);
   }
@@ -1387,7 +1471,7 @@ export class AiQuotaGateway extends TypertRemoteService {
 
   /** Explicit manual/tool refresh (or explicitly opted-in host polling). */
   async refresh(filter) {
-    const want = selectProviders(filter);
+    const want = selectProviders(filter, this.ctx.invocation);
     if (this.config.enabled !== true || this._disposed) return this._view(want);
     await Promise.all(want.map((name) => this._refreshProvider(name)));
     return this._view(want);
@@ -1428,11 +1512,11 @@ export class AiQuotaGateway extends TypertRemoteService {
   async _queryAll(filter) {
     const timeoutMs = this.config.timeoutMs || DEFAULT_TIMEOUT_MS;
     const ALL = PROVIDER_NAMES;
-    const want = selectProviders(filter);
+    const want = selectProviders(filter, this.ctx.invocation);
     if (this.config.enabled !== true || this._disposed) return this._view(want);
     const tasks = [];
     for (const name of want) {
-      if (name === "codex") tasks.push(["codex", codexRateLimits(this.config.codexCli || DEFAULT_CODEX_CLI, timeoutMs)]);
+      if (name === "codex") tasks.push(["codex", queryCodex(this.ctx, this.config, timeoutMs)]);
       else if (name === "kimi") tasks.push(["kimi", queryKimi(this.ctx, this.config, timeoutMs)]);
       else if (name === "glm") tasks.push(["glm", queryGlm(this.ctx, this.config, timeoutMs)]);
       else if (name === "deepseek") tasks.push(["deepseek", queryDeepSeek(this.ctx, this.config, timeoutMs)]);

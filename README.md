@@ -43,7 +43,7 @@ All keys optional, defaults shown.
 | `autoPollingProviders` | `[]` | Providers the host timer may refresh |
 | `refreshIntervalMs` | `0` | Host timer interval (ms); only used when `enabled` and `autoPolling` are `true` |
 | `allowKimiOAuthRefresh` | `false` | Let the plugin refresh Kimi's short-lived access token (it writes the CLI credential file) |
-| `codexCli` | `codex` | codex CLI command or absolute path |
+| `codexCli` | `codex` | Prefer the active DSH Codex subscription by default. Set a different command or an absolute path to use that CLI exclusively. |
 | `deepseekApiKeyEnv` | `DEEPSEEK_API_KEY` | DSH credential ref (fallback: same-named env var) |
 | `minimaxApiKeyEnv` | `MINIMAX_API_KEY` | MiniMax DSH credential ref; also tries `MINIMAX_API_API_KEY` |
 | `minimaxBaseUrl` | `https://api.minimax.cn` | MiniMax API or console origin; `/v1` and `/anthropic` suffixes are removed. International accounts: `https://api.minimax.io` |
@@ -69,13 +69,14 @@ The chip subscribes to the plugin-wide snapshot, so entering/switching conversat
 - **DeepSeek / 302.AI / OpenCode Go**: key resolved through the DSH credentials seam first — `apiKeyEnv` is a credential ref (defaults `DEEPSEEK_API_KEY` / `AI_302_API_KEY` / `OPENCODE_GO_API_KEY`), so a key stored in DSH (e.g. `$DSH_HOME/.credentials.yaml`) wins; a same-named process env var is the fallback for standalone deployments. OpenCode Go also falls back to the `opencode-go` entry in `~/.local/share/opencode/auth.json`.
 - **MiniMax**: a MiniMax API key is resolved through the DSH credentials seam. The default ref is `MINIMAX_API_KEY`; the existing `MINIMAX_API_API_KEY` name is also accepted. The key decides what is queried: an M Plan key (`sk-cp-…`) reports the plan's 5-hour and weekly quota windows, any other key reports the wallet's available amount (cash + voucher + credit − owed), with the cash / voucher split only when it adds up. When the endpoint for that key type says the key is the other kind, the other endpoint is tried. The wallet response carries no currency, so it is inferred from the host (`.io` → USD, otherwise CNY).
 - **GLM Coding Plan**: key resolved through the same credentials seam; the default ref is `ZAI_CODING_CN_API_KEY`, with `ZAI_CODING_API_KEY` and `GLM_CODING_API_KEY` tried next, so either region's key name works. Point `glmBaseUrl` at `https://api.z.ai` for an international coding plan.
-- **Codex / Kimi**: no keys — the local CLI login state is reused (codex CLI on PATH; Kimi Code CLI's OAuth session, auto-refreshed when expired, `kimi login` again if it is gone).
+- **Codex**: by default, read the account selected in **Settings → Codex Subscription** through `dsh-codex-subscription`'s in-process usage route. The quota plugin never reads or copies its OAuth credentials. If the route is absent or no account is signed in, use the local CLI. A subscription error does not silently switch accounts. Renew an expired subscription login in DSH; for a CLI login error, run `codex login` on the DSH host.
+- **Kimi**: reuse Kimi Code CLI's OAuth session; run `kimi login` again if it is gone.
 
 ## Data sources
 
 | Provider | Source |
 | --- | --- |
-| Codex | Local `codex app-server --stdio` JSON-RPC (`account/rateLimits/read`) — 5h / 7d windows |
+| Codex | DSH `codex-subscription/usage` or local `codex app-server --stdio` (`account/rateLimits/read`) — 5h / 7d and separate limits when available |
 | Kimi | `GET {kimiBaseUrl}/usages` (Kimi Code CLI's OAuth login state) |
 | GLM Coding Plan | `GET {glmBaseUrl}/api/monitor/usage/quota/limit` (bearer key) — 5h credit cycle / weekly quota / monthly MCP budget |
 | DeepSeek | `GET {deepseekBaseUrl}/user/balance` (bearer key) |

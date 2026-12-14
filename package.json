@@ -1,8 +1,8 @@
 {
   "name": "dsh-ai-quota",
-  "version": "0.13.0-local.022rc5.1",
+  "version": "0.13.1-local.022rc5.1",
   "scripts": {
-    "test": "node --test test-client-refresh.mjs test-minimax.mjs",
+    "test": "node --test test-client-refresh.mjs test-codex.mjs test-minimax.mjs",
     "check": "node --check index.js && node --check client.js && node --check typert.host.js"
   },
   "description": "DeepSeek Harness plugin: query AI subscription quotas & balances (Codex, Kimi, GLM Coding Plan, DeepSeek, 302.AI, MiniMax, OpenCode Go) as a model tool and a Settings page",
