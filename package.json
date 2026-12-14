@@ -1,6 +1,6 @@
 {
   "name": "dsh-ai-quota",
-  "version": "0.13.1-local.022rc5.1",
+  "version": "0.14.0-dsh030rc2.1",
   "scripts": {
     "test": "node --test test-client-refresh.mjs test-codex.mjs test-minimax.mjs",
     "check": "node --check index.js && node --check client.js && node --check typert.host.js"
@@ -63,12 +63,12 @@
     "zod": "^4.4.3"
   },
   "peerDependencies": {
-    "react": "^18.2.0",
-    "@deepseek-ai/cordis": "~4.1.0",
-    "@deepseek-ai/schemastery": "~3.19.0",
-    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-typert-protocol": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-credentials": "0.2.2-rc.5"
+    "react": "^18.2.0 || ^19.3.1",
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/schemastery": "~3.20.0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-alpha.1 <0.4.0-0",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.3.0-alpha.1 <0.4.0-0",
+    "@deepseek-ai/dsh-credentials": ">=0.3.0-alpha.1 <0.4.0-0"
   },
   "author": "Carrick-K7",
   "repository": {
