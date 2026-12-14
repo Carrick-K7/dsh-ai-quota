@@ -687,3 +687,20 @@ test('MiniMax balance reaches the settings panel and the composer chip', async t
   const chipText = text(chip.render());
   assert(chipText.includes('MiniMax') && chipText.includes('¥74.85'), 'the chip follows the minimax route');
 });
+
+test('apply injects remote.models and remote.subagents required by DSH 0.3 modelDirectories', async t => {
+  const h = harness();
+  const injectedLists = [];
+  const owner = context(h, () => fixture(h.clock.now));
+  const origInject = owner.ctx.inject;
+  owner.ctx.inject = (deps, execute) => {
+    injectedLists.push([...deps]);
+    return origInject.call(owner.ctx, deps, execute);
+  };
+  h.exports.apply(owner.ctx); t.after(() => owner.dispose());
+  await flush();
+  assert(injectedLists.length >= 1, 'expected composer chip ctx.inject call');
+  for (const required of ['slots', 'modelDirectories', 'sessions', 'remote', 'remote.session', 'remote.models', 'remote.subagents']) {
+    assert(injectedLists[0].includes(required), `missing required inject dependency: ${required}`);
+  }
+});
