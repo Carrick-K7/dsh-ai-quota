@@ -1,6 +1,6 @@
 {
   "name": "dsh-ai-quota",
-  "version": "0.14.0-dsh030rc2.1",
+  "version": "0.14.0-dsh030rc2.2",
   "scripts": {
     "test": "node --test test-client-refresh.mjs test-codex.mjs test-minimax.mjs",
     "check": "node --check index.js && node --check client.js && node --check typert.host.js"

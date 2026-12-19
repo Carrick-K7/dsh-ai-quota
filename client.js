@@ -334,11 +334,12 @@ window.__ModuleLoader__.load({
         // row of native readouts (session stats + context meter). The chip
         // must not share that row — it reads as an overlap. When the chip is
         // present the dock wraps, and the chip takes the whole second row,
-        // centred like the row above it. The seat is display:contents, so the
-        // chip is a direct flex item of the dock; :has() targets the dock row
-        // from the seat it contains.
+        // centred like the row above it. The seat and each [data-slot-item]
+        // wrapper are display:contents, so the chip is a direct flex item in
+        // layout but NOT a direct DOM child of the seat. Use a descendant
+        // selector: a child combinator would silently miss the chip.
         'div:has(> [data-slot="conversation.composer.dock"]){flex-wrap:wrap;row-gap:2px}',
-        '[data-slot="conversation.composer.dock"]>.dsh-ab-chip{order:1;flex:0 0 100%;justify-content:center;margin-top:-2px}',
+        '[data-slot="conversation.composer.dock"] .dsh-ab-chip{order:1;flex:0 0 100%;justify-content:center;margin-top:-2px}',
       ].join("\n");
       document.head.appendChild(el);
     }

@@ -550,6 +550,19 @@ test('apply disposal while $mount is pending must not start a deferred quota RPC
   assert.equal(h.writes.length, 0);
 });
 
+test('session chip takes the full row below native composer readouts through slot item anchors', () => {
+  const h = harness();
+  const owner = context(h, () => fixture(h.clock.now));
+  h.exports.apply(owner.ctx);
+  owner.dispose();
+  const sheet = h.document.getElementById('dsh-ai-quota-styles');
+  assert(sheet);
+  assert(sheet.textContent.includes('div:has(> [data-slot="conversation.composer.dock"]){flex-wrap:wrap;row-gap:2px}'));
+  // DSH list slots put [data-slot-item] between the seat and the chip. A
+  // direct-child selector misses, leaving the chip beside the native readouts.
+  assert(sheet.textContent.includes('[data-slot="conversation.composer.dock"] .dsh-ab-chip{order:1;flex:0 0 100%;justify-content:center;margin-top:-2px}'));
+});
+
 test('Panel and both composer seats share one store; mounting, navigation and closing add no quota requests', async t => {
   const h = harness(); let calls = 0;
   const owner = context(h, () => { calls++; return fixture(h.clock.now, String(50 - calls)); });
