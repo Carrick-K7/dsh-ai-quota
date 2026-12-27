@@ -563,6 +563,19 @@ test('session chip takes the full row below native composer readouts through slo
   assert(sheet.textContent.includes('[data-slot="conversation.composer.dock"] .dsh-ab-chip{order:1;flex:0 0 100%;justify-content:center;margin-top:-2px}'));
 });
 
+test('hero chip moves below the input card through slot item anchors', () => {
+  const h = harness();
+  const owner = context(h, () => fixture(h.clock.now));
+  h.exports.apply(owner.ctx);
+  owner.dispose();
+  const sheet = h.document.getElementById('dsh-ai-quota-styles');
+  assert(sheet);
+  // The heatmap owns order:99. The chip must cross the same display:contents
+  // slot-item wrappers as the session chip for order:50 to reach the flex item.
+  assert(sheet.textContent.includes('[data-slot="conversation.input.dock"] .dsh-ab-chip{order:50;align-self:center}'));
+  assert(!sheet.textContent.includes('[data-slot="conversation.input.dock"]>.dsh-ab-chip'));
+});
+
 test('Panel and both composer seats share one store; mounting, navigation and closing add no quota requests', async t => {
   const h = harness(); let calls = 0;
   const owner = context(h, () => { calls++; return fixture(h.clock.now, String(50 - calls)); });

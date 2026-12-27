@@ -325,11 +325,12 @@ window.__ModuleLoader__.load({
         ".dsh-ab-visreset{font-size:12px;line-height:22px;color:var(--dsw-alias-label-tertiary);background:none;border:none;cursor:pointer;padding:0 2px;text-decoration:underline}",
         ".dsh-ab-visreset:hover{color:var(--dsw-alias-label-primary)}",
         // Hero fallback placement: the hero composer is a flex column where the
-        // token heatmap's root uses order:99 to drop below the input card. Our
-        // chip span is a direct seat child (the seat is display:contents), so
-        // order:50 lands it between card and heatmap, and align-self:center
-        // keeps it on the card's horizontal center axis.
-        '[data-slot="conversation.input.dock"]>.dsh-ab-chip{order:50;align-self:center}',
+        // token heatmap's root uses order:99 to drop below the input card. The
+        // seat and each [data-slot-item] wrapper are display:contents, so the
+        // chip is a direct flex item in layout but NOT a direct DOM child of
+        // the seat. Match through those wrappers: order:50 lands it between
+        // card and heatmap, and align-self:center keeps its horizontal axis.
+        '[data-slot="conversation.input.dock"] .dsh-ab-chip{order:50;align-self:center}',
         // Session placement: conversation.composer.dock is a single centered
         // row of native readouts (session stats + context meter). The chip
         // must not share that row — it reads as an overlap. When the chip is
